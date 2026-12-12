@@ -1,8 +1,9 @@
 import { useEffect, useState } from "react";
 import { decryptBytes, encryptBytes } from "./crypto";
 import { ProtectedViewer } from "./ProtectedViewer";
+import { renderPdfPage } from "./pdfHelper";
 
-const API = "http://localhost:8000/api";
+const API = import.meta.env.VITE_API_URL || "/api";
 
 interface AuditRow {
   viewer_token: string;
@@ -28,7 +29,9 @@ export default function App() {
   const [file, setFile] = useState<File | null>(null);
   const [text, setText] = useState("");
   const [allowedEmail, setAllowedEmail] = useState("");
+  const [viewSeconds, setViewSeconds] = useState(120);
   const [link, setLink] = useState("");
+  const [copied, setCopied] = useState(false);
   const [auditLogs, setAuditLogs] = useState<AuditRow[]>([]);
   const [detectiveRes, setDetectiveRes] = useState<DetectiveResult | null>(null);
 
@@ -37,8 +40,10 @@ export default function App() {
   const [otpSent, setOtpSent] = useState(false);
   const [otp, setOtp] = useState("");
   const [error, setError] = useState("");
-  const [unlockInfo, setUnlockInfo] = useState<{ token: string; email: string; openedAt: string } | null>(null);
+  const [unlockInfo, setUnlockInfo] = useState<{ token: string; email: string; openedAt: string; viewSeconds: number } | null>(null);
   const [imgUrl, setImgUrl] = useState("");
+  const [pdfBytes, setPdfBytes] = useState<Uint8Array | null>(null);
+  const [pdfPage, setPdfPage] = useState({ current: 1, total: 1 });
   const [plainText, setPlainText] = useState("");
   const [shredded, setShredded] = useState(false);
 
@@ -59,6 +64,15 @@ export default function App() {
       .then(setMeta)
       .catch((e) => setError(e.message));
   }, [isUnlock, docId]);
+
+  useEffect(() => {
+    if (!plainText || !unlockInfo) return;
+    const t = setTimeout(() => {
+      setPlainText("");
+      setShredded(true);
+    }, unlockInfo.viewSeconds * 1000);
+    return () => clearTimeout(t);
+  }, [plainText, unlockInfo]);
 
   async function handleUpload() {
     let bytes: Uint8Array;
@@ -82,10 +96,12 @@ export default function App() {
         filename,
         mime_type: mime,
         allowed_email: allowedEmail,
+        view_seconds: viewSeconds,
       }),
     });
     const data = await res.json();
     setLink(`${window.location.origin}/v/${data.doc_id}#${enc.urlKey}`);
+    setCopied(false);
   }
 
   async function handleSendOtp() {
@@ -114,9 +130,19 @@ export default function App() {
       const data = await res.json();
 
       const plain = await decryptBytes(data.ciphertext_b64, data.iv_b64, urlKey);
-      setUnlockInfo({ token: data.viewer_token, email: data.verified_email, openedAt: data.opened_at });
+      setUnlockInfo({
+        token: data.viewer_token,
+        email: data.verified_email,
+        openedAt: data.opened_at,
+        viewSeconds: data.view_seconds ?? 120,
+      });
 
-      if (data.mime_type.startsWith("image/")) {
+      if (data.mime_type === "application/pdf" || data.filename.toLowerCase().endsWith(".pdf")) {
+        setPdfBytes(plain);
+        const rendered = await renderPdfPage(plain, 1);
+        setImgUrl(rendered.pageUrl);
+        setPdfPage({ current: rendered.currentPage, total: rendered.totalPages });
+      } else if (data.mime_type.startsWith("image/")) {
         setImgUrl(URL.createObjectURL(new Blob([plain.slice().buffer], { type: data.mime_type })));
       } else {
         setPlainText(new TextDecoder().decode(plain));
@@ -125,6 +151,13 @@ export default function App() {
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Unlock failed");
     }
+  }
+
+  async function changePdfPage(nextPage: number) {
+    if (!pdfBytes) return;
+    const rendered = await renderPdfPage(pdfBytes, nextPage);
+    setImgUrl(rendered.pageUrl);
+    setPdfPage({ current: rendered.currentPage, total: rendered.totalPages });
   }
 
   async function handleDetective(leakedFile: File | null) {
@@ -147,52 +180,87 @@ export default function App() {
           return;
         }
         if (!res.ok) {
-          setDetectiveRes({
-            found: false,
-            message: `Server Error (${res.status}): ${data.detail || "Check backend terminal"}`,
-          });
+          setDetectiveRes({ found: false, message: `Server Error (${res.status}): ${data.detail || "Check backend"}` });
           return;
         }
         setDetectiveRes(data);
       } catch {
-        setDetectiveRes({
-          found: false,
-          message: "Cannot connect to backend at http://localhost:8000!",
-        });
+        setDetectiveRes({ found: false, message: "Cannot connect to backend!" });
       }
     };
     reader.readAsDataURL(leakedFile);
   }
 
   return (
-    <div style={{ maxWidth: 640, margin: "40px auto", fontFamily: "system-ui", padding: 20 }}>
-      <h1>🛡️ StegoShred</h1>
+    <div className="shell">
+      <div className="header">
+        <div>
+          <h1>🛡️ StegoShred</h1>
+          <p className="subtitle">Zero-Knowledge Ephemeral Vault & Steganographic Leak Attribution</p>
+        </div>
+        <span className="pill">AES-256-GCM</span>
+      </div>
 
       {!isUnlock ? (
-        <div style={{ display: "grid", gap: 14 }}>
-          <input type="file" accept="image/*,.txt" onChange={(e) => setFile(e.target.files?.[0] || null)} />
-          <textarea rows={3} placeholder="Or type a secret password/message..." value={text} onChange={(e) => setText(e.target.value)} />
-          <input
-            type="email"
-            placeholder="Allowed viewer email (e.g. amit@gmail.com)"
-            value={allowedEmail}
-            onChange={(e) => setAllowedEmail(e.target.value)}
-            style={{ padding: 8 }}
-          />
-          <button onClick={handleUpload} style={{ padding: 10, cursor: "pointer" }}>
-            Encrypt & Create OTP-Locked Link
-          </button>
-
-          {link && (
-            <div style={{ background: "#f3f4f6", padding: 12, wordBreak: "break-all" }}>
-              <b>1-Time Link:</b> <a href={link}>{link}</a>
+        <>
+          <div className="card">
+            <h3 style={{ margin: 0 }}>🔐 Lock & Share 1-Time Secret (Image, PDF, or Text)</h3>
+            <input type="file" accept="image/*,.pdf,.txt" onChange={(e) => setFile(e.target.files?.[0] || null)} />
+            <textarea rows={3} placeholder="Or paste a secret password / API key..." value={text} onChange={(e) => setText(e.target.value)} />
+            <input
+              type="email"
+              placeholder="Allowed viewer email (e.g. amit@gmail.com)"
+              value={allowedEmail}
+              onChange={(e) => setAllowedEmail(e.target.value)}
+            />
+            <div style={{ display: "grid", gap: 6 }}>
+              <label className="subtitle" style={{ margin: 0 }}>Self-Destruct Reading Window (after opening):</label>
+              <select
+                value={viewSeconds}
+                onChange={(e) => setViewSeconds(Number(e.target.value))}
+                style={{
+                  width: "100%",
+                  background: "#020617",
+                  color: "#f8fafc",
+                  border: "1px solid #334155",
+                  borderRadius: 8,
+                  padding: "10px 12px",
+                  fontSize: 14,
+                }}
+              >
+                <option value={30}>30 Seconds (Quick Password / PIN)</option>
+                <option value={120}>2 Minutes (Photo / ID Card)</option>
+                <option value={300}>5 Minutes (Multi-Page PDF)</option>
+                <option value={600}>10 Minutes (Detailed Document)</option>
+              </select>
             </div>
-          )}
+            <button className="btn" onClick={handleUpload}>
+              Encrypt in Browser & Generate 1-Time Link
+            </button>
 
-          <div style={{ marginTop: 18, padding: 14, border: "2px dashed #9ca3af", borderRadius: 8 }}>
-            <h3 style={{ marginTop: 0 }}>🕵️ Leak Detective (Scan Leaked Image)</h3>
-            <p style={{ fontSize: 13, color: "#4b5563" }}>
-              Upload any leaked/cropped PNG screenshot (even with Stealth Mode ON) to extract the invisible pixel token:
+            {link && (
+              <div className="link-box">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                  <b>One-Time Zero-Knowledge Link</b>
+                  <button
+                    className="btn-sm"
+                    onClick={() => {
+                      navigator.clipboard.writeText(link);
+                      setCopied(true);
+                    }}
+                  >
+                    {copied ? "✅ Copied" : "📋 Copy"}
+                  </button>
+                </div>
+                <a href={link}>{link}</a>
+              </div>
+            )}
+          </div>
+
+          <div className="detective-box">
+            <h3 style={{ margin: 0 }}>🕵️ Leak Detective (Scan Leaked Image / PDF Screenshot)</h3>
+            <p className="subtitle" style={{ margin: 0 }}>
+              Upload any leaked or cropped PNG screenshot (even in Stealth Mode) to trace the verified viewer:
             </p>
             <input
               type="file"
@@ -203,12 +271,12 @@ export default function App() {
               }}
             />
             {detectiveRes && (
-              <div style={{ marginTop: 10, padding: 10, background: detectiveRes.found ? "#fef2f2" : "#f3f4f6" }}>
+              <div className={detectiveRes.found ? "badge-burn" : "badge-scan"}>
                 {detectiveRes.found ? (
                   <>
-                    <b>🚨 LEAK TRACED!</b> Token: <b>#{detectiveRes.token}</b> ({detectiveRes.confidence}% confidence)
+                    <b>🚨 LEAK TRACED!</b> Token: <span className="token">#{detectiveRes.token}</span> ({detectiveRes.confidence}% confidence)
                     {detectiveRes.record && (
-                      <div>
+                      <div style={{ marginTop: 4 }}>
                         Verified Leaker: <b>{detectiveRes.record.verified_email}</b> · File: {detectiveRes.record.filename} · {detectiveRes.record.opened_at}
                       </div>
                     )}
@@ -220,61 +288,79 @@ export default function App() {
             )}
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-            <h3 style={{ margin: 0 }}>📜 SQLite Forensic Audit Log</h3>
-            <button onClick={loadAuditLogs} style={{ fontSize: 12, padding: "4px 8px", cursor: "pointer" }}>
-              🔄 Refresh
-            </button>
+          <div className="card">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <h3 style={{ margin: 0 }}>📜 SQLite Forensic Audit Log</h3>
+              <button className="btn-sm" onClick={loadAuditLogs}>🔄 Refresh</button>
+            </div>
+            {auditLogs.length === 0 ? (
+              <p className="subtitle">No unlocks recorded yet.</p>
+            ) : (
+              <table className="audit-table">
+                <thead>
+                  <tr><th>Token</th><th>Verified Email</th><th>File</th><th>Opened At</th></tr>
+                </thead>
+                <tbody>
+                  {auditLogs.map((row) => (
+                    <tr key={row.viewer_token}>
+                      <td className="token">#{row.viewer_token}</td>
+                      <td>{row.verified_email}</td>
+                      <td>{row.filename}</td>
+                      <td>{row.opened_at}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            )}
           </div>
-          {auditLogs.length === 0 ? <p style={{ color: "#666" }}>No unlocks recorded yet.</p> : (
-            <table border={1} cellPadding={6} style={{ borderCollapse: "collapse", fontSize: 14 }}>
-              <thead><tr><th>Token</th><th>Verified Email</th><th>File</th><th>Opened At</th></tr></thead>
-              <tbody>
-                {auditLogs.map((row) => (
-                  <tr key={row.viewer_token}>
-                    <td><b>#{row.viewer_token}</b></td>
-                    <td>{row.verified_email}</td>
-                    <td>{row.filename}</td>
-                    <td>{row.opened_at}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          )}
-        </div>
+        </>
       ) : (
-        <div style={{ display: "grid", gap: 12 }}>
-          {error && <p style={{ color: "crimson" }}>🔥 {error}</p>}
+        <div className="card">
+          {error && <div className="badge-burn">🔥 {error}</div>}
 
           {meta && meta.requires_otp && (
             <>
-              <p>Locked File: <b>{meta.filename}</b> (1-Time OTP Required)</p>
-              <input type="email" placeholder="Enter your authorized email..." value={email} onChange={(e) => setEmail(e.target.value)} style={{ padding: 8 }} />
+              <p style={{ margin: 0 }}>Locked File: <b>{meta.filename}</b> (1-Time OTP Required)</p>
+              <input type="email" placeholder="Enter your authorized email..." value={email} onChange={(e) => setEmail(e.target.value)} />
               {!otpSent ? (
-                <button onClick={handleSendOtp} style={{ padding: 10 }}>Send 1-Time OTP</button>
+                <button className="btn" onClick={handleSendOtp}>Send 1-Time OTP</button>
               ) : (
                 <>
-                  <p style={{ color: "green" }}>✅ OTP sent! Check your Python terminal.</p>
-                  <input type="text" placeholder="Enter 6-digit OTP..." value={otp} onChange={(e) => setOtp(e.target.value)} style={{ padding: 8 }} />
-                  <button onClick={handleUnlock} style={{ padding: 10 }}>Verify OTP & Reveal Secret</button>
+                  <div className="badge-ok">✅ OTP sent! Check your backend terminal for the 6-digit code.</div>
+                  <input type="text" placeholder="Enter 6-digit OTP..." value={otp} onChange={(e) => setOtp(e.target.value)} />
+                  <button className="btn" onClick={handleUnlock}>Verify OTP & Reveal Secret</button>
                 </>
               )}
             </>
           )}
 
           {meta && !meta.requires_otp && (
-            <button onClick={handleUnlock} style={{ padding: 10 }}>Unlock "{meta.filename}"</button>
+            <button className="btn" onClick={handleUnlock}>Unlock "{meta.filename}" (Burns on View!)</button>
           )}
 
           {unlockInfo && !shredded && (
-            <div style={{ background: "#ecfdf5", padding: 10, border: "1px solid #10b981" }}>
-              ✅ Verified: <b>{unlockInfo.email}</b> · Forensic Token: <b>#{unlockInfo.token}</b>
+            <div className="badge-ok">
+              ✅ Verified: <b>{unlockInfo.email}</b> · Forensic Token: <span className="token">#{unlockInfo.token}</span>
+            </div>
+          )}
+
+          {pdfBytes && pdfPage.total > 1 && !shredded && (
+            <div style={{ display: "flex", gap: 10, alignItems: "center" }}>
+              <button className="btn-sm" disabled={pdfPage.current <= 1} onClick={() => changePdfPage(pdfPage.current - 1)}>
+                ◀ Prev
+              </button>
+              <span className="subtitle" style={{ margin: 0 }}>
+                Page {pdfPage.current} of {pdfPage.total}
+              </span>
+              <button className="btn-sm" disabled={pdfPage.current >= pdfPage.total} onClick={() => changePdfPage(pdfPage.current + 1)}>
+                Next ▶
+              </button>
             </div>
           )}
 
           {shredded && (
-            <div style={{ background: "#fef2f2", padding: 16, border: "1px solid #ef4444", color: "crimson" }}>
-              🔥 <b>20-second window expired — Canvas wiped from browser memory!</b>
+            <div className="badge-burn">
+              🔥 <b>Reading window closed — Canvas & browser memory wiped!</b>
             </div>
           )}
 
@@ -284,11 +370,30 @@ export default function App() {
               email={unlockInfo.email}
               token={unlockInfo.token}
               openedAt={unlockInfo.openedAt}
-              onExpire={() => setShredded(true)}
+              viewSeconds={unlockInfo.viewSeconds}
+              onExpire={() => {
+                setShredded(true);
+                setPdfBytes(null);
+                setImgUrl("");
+              }}
             />
           )}
 
-          {plainText && <pre style={{ background: "#f3f4f6", padding: 12 }}>{plainText}</pre>}
+          {plainText && !shredded && (
+            <div style={{ display: "grid", gap: 10 }}>
+              <pre className="badge-scan" style={{ whiteSpace: "pre-wrap", margin: 0 }}>{plainText}</pre>
+              <button
+                className="btn-sm"
+                onClick={() => {
+                  setPlainText("");
+                  setShredded(true);
+                }}
+                style={{ justifySelf: "start", borderColor: "#ef4444", color: "#fca5a5" }}
+              >
+                🔥 Shred Message Now
+              </button>
+            </div>
+          )}
         </div>
       )}
     </div>

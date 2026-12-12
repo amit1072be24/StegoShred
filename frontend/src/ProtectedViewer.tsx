@@ -5,19 +5,28 @@ interface Props {
   email: string;
   token: string;
   openedAt: string;
+  viewSeconds: number;
   onExpire: () => void;
 }
 
-export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: Props) {
+export function ProtectedViewer({ imageUrl, email, token, openedAt, viewSeconds, onExpire }: Props) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [size, setSize] = useState({ w: 500, h: 350 });
-  const [secondsLeft, setSecondsLeft] = useState(20);
+  const [secondsLeft, setSecondsLeft] = useState(viewSeconds);
   const [spotlightOn, setSpotlightOn] = useState(true);
   const [visibleWatermark, setVisibleWatermark] = useState(true);
   const [pos, setPos] = useState({ x: 250, y: 175 });
   const [windowHidden, setWindowHidden] = useState(false);
 
-  // Draw image + visible tiled watermark + invisible pixel watermark on <canvas>
+  function shredNow() {
+    if (canvasRef.current) {
+      canvasRef.current.width = 0;
+      canvasRef.current.height = 0;
+    }
+    if (imageUrl.startsWith("blob:")) URL.revokeObjectURL(imageUrl);
+    onExpire();
+  }
+
   useEffect(() => {
     const img = new Image();
     img.onload = () => {
@@ -32,12 +41,10 @@ export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: 
       const ctx = canvas.getContext("2d");
       if (!ctx) return;
 
-      // 1. Solid background + photo
       ctx.fillStyle = "#ffffff";
       ctx.fillRect(0, 0, w, h);
       ctx.drawImage(img, 0, 0, w, h);
 
-      // 2. Optional Visible Tiled Watermark
       if (visibleWatermark) {
         ctx.save();
         ctx.font = "bold 14px system-ui";
@@ -52,7 +59,6 @@ export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: 
         ctx.restore();
       }
 
-      // 3. Invisible Pixel Watermark (8x8 Blue-channel LSB with "PV:<TOKEN>")
       const imgData = ctx.getImageData(0, 0, w, h);
       const data = imgData.data;
       const payload = ("PV:" + token).padEnd(8, " ").slice(0, 8);
@@ -61,8 +67,8 @@ export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: 
         for (let x = 0; x < w; x++) {
           const bit = (code >> (7 - (x % 8))) & 1;
           const idx = (y * w + x) * 4 + 2;
-          data[idx] = (data[idx] & 0xfe) | bit; // Blue channel LSB
-          data[idx + 1] = 255;                  // Keep Alpha solid
+          data[idx] = (data[idx] & 0xfe) | bit;
+          data[idx + 1] = 255;
         }
       }
       ctx.putImageData(imgData, 0, 0);
@@ -70,27 +76,20 @@ export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: 
     img.src = imageUrl;
   }, [imageUrl, email, token, openedAt, visibleWatermark]);
 
-  // 20-second Auto-Shred Countdown
   useEffect(() => {
     const timer = setInterval(() => {
       setSecondsLeft((s) => {
         if (s <= 1) {
           clearInterval(timer);
-          if (canvasRef.current) {
-            canvasRef.current.width = 0;
-            canvasRef.current.height = 0;
-          }
-          URL.revokeObjectURL(imageUrl);
-          onExpire();
+          shredNow();
           return 0;
         }
         return s - 1;
       });
     }, 1000);
     return () => clearInterval(timer);
-  }, [imageUrl, onExpire]);
+  }, [imageUrl]);
 
-  // Auto-blank when user switches tabs or opens external screenshot tools
   useEffect(() => {
     const hide = () => setWindowHidden(true);
     const show = () => setWindowHidden(false);
@@ -114,11 +113,14 @@ export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: 
     a.click();
   }
 
+  const mins = Math.floor(secondsLeft / 60);
+  const secs = String(secondsLeft % 60).padStart(2, "0");
+
   return (
     <div style={{ display: "grid", gap: 10 }}>
-      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-        <b style={{ color: secondsLeft <= 5 ? "crimson" : "#111" }}>
-          ⏳ Auto-Shredding in {secondsLeft}s
+      <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", color: "#e2e8f0" }}>
+        <b style={{ color: secondsLeft <= 10 ? "#f87171" : "#e2e8f0" }}>
+          ⏳ Auto-Shredding in {mins}:{secs}
         </b>
         <label style={{ fontSize: 13 }}>
           <input type="checkbox" checked={spotlightOn} onChange={(e) => setSpotlightOn(e.target.checked)} /> Spotlight Blur
@@ -126,8 +128,11 @@ export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: 
         <label style={{ fontSize: 13 }}>
           <input type="checkbox" checked={visibleWatermark} onChange={(e) => setVisibleWatermark(e.target.checked)} /> Visible Text (OFF = Stealth Mode)
         </label>
-        <button onClick={downloadTestLeak} style={{ fontSize: 12, padding: "4px 8px", cursor: "pointer" }}>
-          🧪 Simulate Leak Snapshot (PNG)
+        <button className="btn-sm" onClick={downloadTestLeak}>
+          🧪 Simulate Leak Snapshot
+        </button>
+        <button className="btn-sm" onClick={shredNow} style={{ borderColor: "#ef4444", color: "#fca5a5" }}>
+          🔥 Shred Now
         </button>
       </div>
 
@@ -137,13 +142,20 @@ export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: 
           const rect = e.currentTarget.getBoundingClientRect();
           setPos({ x: e.clientX - rect.left, y: e.clientY - rect.top });
         }}
+        onTouchMove={(e) => {
+          const rect = e.currentTarget.getBoundingClientRect();
+          const t = e.touches[0];
+          setPos({ x: t.clientX - rect.left, y: t.clientY - rect.top });
+        }}
         style={{
           position: "relative",
           width: size.w,
           height: size.h,
           overflow: "hidden",
-          border: "2px solid #e5e7eb",
+          border: "2px solid #334155",
+          borderRadius: 8,
           userSelect: "none",
+          touchAction: "none",
         }}
       >
         <canvas ref={canvasRef} style={{ display: "block" }} />
@@ -155,7 +167,7 @@ export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: 
               inset: 0,
               backdropFilter: "blur(16px)",
               WebkitBackdropFilter: "blur(16px)",
-              background: "rgba(0,0,0,0.25)",
+              background: "rgba(0,0,0,0.35)",
               maskImage: `radial-gradient(circle 90px at ${pos.x}px ${pos.y}px, transparent 0%, black 100%)`,
               WebkitMaskImage: `radial-gradient(circle 90px at ${pos.x}px ${pos.y}px, transparent 0%, black 100%)`,
               pointerEvents: "none",
@@ -168,8 +180,8 @@ export function ProtectedViewer({ imageUrl, email, token, openedAt, onExpire }: 
             style={{
               position: "absolute",
               inset: 0,
-              background: "#111",
-              color: "#fff",
+              background: "#020617",
+              color: "#f8fafc",
               display: "grid",
               placeItems: "center",
               fontWeight: 600,

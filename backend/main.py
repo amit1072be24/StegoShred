@@ -1,10 +1,13 @@
 import io
+import os
 import time
 import base64
+import smtplib
 import sqlite3
 import secrets
 import threading
 from datetime import datetime
+from email.message import EmailMessage
 import numpy as np
 from PIL import Image
 from fastapi import FastAPI, HTTPException
@@ -23,6 +26,23 @@ app.add_middleware(
 VAULT: dict[str, dict] = {}
 LOCK = threading.Lock()
 DB_PATH = "audit.db"
+
+SMTP_EMAIL = os.getenv("SMTP_EMAIL", "")
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+
+
+def deliver_otp(to_email: str, otp: str):
+    print(f"\n[1-TIME OTP] Email: {to_email}  |  Code: {otp}  (valid 2 mins)\n")
+    if not (SMTP_EMAIL and SMTP_PASSWORD):
+        return
+    msg = EmailMessage()
+    msg["Subject"] = f"StegoShred 1-Time Unlock Code: {otp}"
+    msg["From"] = SMTP_EMAIL
+    msg["To"] = to_email
+    msg.set_content(f"Your 1-time StegoShred verification code is: {otp}\nValid for 2 minutes.")
+    with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+        smtp.login(SMTP_EMAIL, SMTP_PASSWORD)
+        smtp.send_message(msg)
 
 
 def init_db():
@@ -48,6 +68,7 @@ class CreateSecret(BaseModel):
     mime_type: str = "text/plain"
     allowed_email: str = ""
     ttl_seconds: int = 600
+    view_seconds: int = 120
 
 
 class SendOtpReq(BaseModel):
@@ -71,7 +92,7 @@ def hello():
 @app.post("/api/vault")
 def create_secret(req: CreateSecret):
     doc_id = secrets.token_urlsafe(6)
-    print(f"[ZERO-KNOWLEDGE] Saved locked gibberish for {doc_id}: {req.ciphertext_b64[:32]}...")
+    safe_view = max(15, min(req.view_seconds, 1800))
     with LOCK:
         VAULT[doc_id] = {
             "ciphertext_b64": req.ciphertext_b64,
@@ -80,6 +101,7 @@ def create_secret(req: CreateSecret):
             "mime_type": req.mime_type,
             "allowed_email": req.allowed_email.strip().lower(),
             "expires_at": time.time() + req.ttl_seconds,
+            "view_seconds": safe_view,
             "otp": None,
             "otp_expires": 0.0,
             "otp_attempts": 0,
@@ -118,8 +140,8 @@ def send_otp(doc_id: str, req: SendOtpReq):
         item["otp_expires"] = time.time() + 120
         item["otp_attempts"] = 0
 
-    print(f"\n[1-TIME OTP] Email: {email}  |  Code: {otp}  (valid 2 mins)\n")
-    return {"message": "OTP generated! Check your backend terminal."}
+    deliver_otp(email, otp)
+    return {"message": "OTP generated!"}
 
 
 @app.post("/api/vault/{doc_id}/reveal")
@@ -163,6 +185,7 @@ def reveal_and_burn(doc_id: str, req: RevealReq):
             "viewer_token": token,
             "verified_email": email,
             "opened_at": opened_at,
+            "view_seconds": item.get("view_seconds", 120),
         }
 
 
