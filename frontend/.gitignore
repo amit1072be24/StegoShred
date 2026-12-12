@@ -1,0 +1,14 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+audit.db
+
+# Node / React
+node_modules/
+dist/
+
+# Secrets & local test files
+.env
+*.png
